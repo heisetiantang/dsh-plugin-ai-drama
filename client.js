@@ -4344,6 +4344,8 @@ dialog.ad-modal-backdrop[data-asset-chip-lightbox='true']::backdrop{background:c
           const value = row && typeof row === 'object' ? row : {}
           const name = String(value.name || '').trim()
           if (!name) return
+          // 旧版提取器把面板键值行（姓名/模板/总等级/阶位…）当成了角色；分析已判 ignore 且没挂卡的行不再进清单。
+          if (!value.cardId && String(value.action || '') === 'ignore') return
           const key = group.type + ':' + assetSyncNorm(name)
           const hasCard = Boolean(value.cardId) || value.hasCard === true || value.action === 'bind'
           const pending = !hasCard && sent[key] === true
