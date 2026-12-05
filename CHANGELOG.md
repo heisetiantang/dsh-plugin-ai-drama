@@ -2,6 +2,20 @@
 
 本项目遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## fork-2 — 2026-12-05（本 fork 新增）
+
+**热重载插件（不再需要重启 DSH）**
+
+- 新增 `lib/plugin-reload.js`：`canHotReload(hmr)` / `scheduleHotReload(hmr, {delayMs, onError})`。
+  走 DSH 内置 `@deepseek-ai/dsh-hmr` 的 `reconcileProfile()`（必须在 `hmr.runExclusive()` 内执行），
+  由它比对磁盘与已加载模块、逐出变化文件、重启对应 Loader entry。
+- `METHODS` 新增 `plugin-reload`（路由 `POST /api/ai-drama/plugin-reload`，需 `x-ai-drama-request: 1`）：
+  先回 `{ok:true, scheduled:true}`，400ms 后再调度重载，避免自己的 entry 被停掉时响应发不出去。
+  宿主没有 `hmr` 服务时回 `{ok:false, error:'宿主未启用 HMR…'}`。
+- 客户端「资产分析」工具条新增「重载插件」按钮（`data-plugin-reload`）：点击 → 调路由 → 2.4 秒后自动刷新页面。
+- 测试：`test/plugin-reload-smoke.mjs`（6 项：可用性判定/事务内调用/延迟/错误吞掉）、
+  `test/plugin-reload-route.mjs`（2 项：路由注册与响应、无 hmr 时的降级）。`node test/public-smoke.mjs` 仍 39/39。
+
 ## fork-1 — 2026-12-05（本 fork 新增）
 
 **九字段剧本适配**（`lib/ninefield.js`）

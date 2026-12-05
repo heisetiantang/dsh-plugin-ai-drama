@@ -20831,6 +20831,15 @@ wbGenStatus === 'sent' && Date.now() - wbGenSentAt < 5000 ? h('span', { classNam
             h('div', { style: { flex: 1 } }),
             h('button', { type: 'button', className: 'ad-btn ad-sm ad-primary', 'data-asset-sync-button': 'true', disabled: syncing || waiting, onClick: () => sendAssetSyncAgent().catch(() => {}) }, waiting ? '等待 Agent…' : syncing ? (assetSyncPhase === 'sending' ? '等待 Agent…' : assetSyncPhase === 'saving' ? '保存中…' : '分析中…') : '资产分析'),
             h('button', { type: 'button', className: 'ad-btn ad-sm', 'data-asset-sync-refresh': 'true', disabled: syncing, onClick: () => runAssetSync(true).catch(() => {}) }, '刷新'),
+            // fork-2（本 fork 新增）：重载插件按钮——改完插件代码后点这里，不必重启 DSH
+            h('button', { type: 'button', className: 'ad-btn ad-sm', 'data-plugin-reload': 'true', title: '按磁盘文件重载插件（改完 index.js / lib 后点这里，1–3 秒后页面自动刷新）', onClick: () => {
+              const notify = (message) => { try { if (typeof say === 'function') { say(message); return } } catch { /* ignore */ } try { window.dshToast && window.dshToast(message) } catch { /* ignore */ } }
+              api('plugin-reload').then((res) => {
+                notify('插件重载中，1–3 秒后自动刷新页面')
+                window.setTimeout(() => { try { window.location.reload() } catch { /* ignore */ } }, 2400)
+                return res
+              }).catch((error) => { notify('重载不可用：' + ((error && error.message) || '请重启 DSH')) })
+            } }, '重载插件'),
             h('button', { type: 'button', className: 'ad-btn ad-sm', 'data-asset-sync-collapse': 'true', 'aria-expanded': assetSyncCollapsed ? 'false' : 'true', 'aria-busy': busy ? 'true' : 'false', onClick: () => { assetSyncCollapseManualRef.current = true; setAssetSyncCollapsed((value) => !value) } }, assetSyncCollapsed ? '▸' : '▾')),
           bodyNode,
           assetListDialogNode)

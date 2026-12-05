@@ -28,6 +28,7 @@ import { buildDramaContextCard, summarizeWriteFeedback } from './lib/context-car
 import { resolveCurrentProject } from './lib/context-project.js'
 import { listDataSources } from './lib/sources.js'
 import * as flowState from './lib/flow-state.js'
+import { scheduleHotReload } from './lib/plugin-reload.js'
 import * as styleDna from './lib/style-dna.js'
 import * as styleInjection from './lib/style-injection.js'
 import * as assetReview from './lib/assets.js'
@@ -81,6 +82,8 @@ const SKILLS_DIR = path.join(PLUGIN_DIR, 'skills')
 
 const METHODS = [
   'ping',
+  // fork-2（本 fork 新增）：宿主插件热重载（走 dsh-hmr 的 reconcileProfile，不重启进程）
+  'plugin-reload',
   'status',
   // P2-1 / E5（多数据源，Lead 批准、契约 §6 登记）：add-only，旧 67 条行为不变。
   'sources-list',
@@ -2077,6 +2080,24 @@ function createHandler(scope, config, pluginCtx, pluginHost) {
       if (!METHODS.includes(method)) return fail(404, 'not-found', `未知方法：${method}`)
 
       if (method === 'ping') return reply(200, { ok: true, name, version: VERSION })
+
+      // fork-2（本 fork 新增）：热重载插件自身。
+      // 由 dsh-hmr 比对磁盘与已加载模块后重启本插件 entry，调用方需在 1–3 秒后刷新页面。
+      if (method === 'plugin-reload') {
+        const hmr = getHostService('hmr')
+        const outcome = scheduleHotReload(hmr, {
+          delayMs: 400,
+          onError: (error) => {
+            try { pluginCtx.logger?.warn?.('[ai-drama] 热重载失败：' + (error && error.message ? error.message : error)) } catch { /* ignore */ }
+          },
+        })
+        if (!outcome.ok) return reply(200, { ok: false, error: outcome.reason, reason: outcome.reason })
+        return reply(200, {
+          ok: true,
+          scheduled: true,
+          note: '约 1–3 秒后按磁盘文件重新加载；随后刷新页面即可看到新代码',
+        })
+      }
 
       // P2-1 / E5：数据源枚举不依赖单一工作区解析，先于 resolveWorkspaceRoot 返回。
       if (method === 'sources-list') {

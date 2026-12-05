@@ -55,7 +55,8 @@
   "scripts": {
     "test": "node test/public-smoke.mjs",
     "check": "node --check index.js && node --check client.js && node --check preset.js",
-    "test:ninefield": "node test/ninefield-smoke.mjs"
+    "test:ninefield": "node test/ninefield-smoke.mjs",
+    "test:reload": "node test/plugin-reload-smoke.mjs && node test/plugin-reload-route.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-skill-filesystem": ">=0.2.0-rc.2 <0.3.0"
