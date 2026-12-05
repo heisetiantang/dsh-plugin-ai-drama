@@ -8,6 +8,7 @@
  */
 import assert from 'node:assert/strict'
 import { isNineField, parseNineField, nineFieldScenes, nineFieldSpeakers } from '../lib/ninefield.js'
+import { parseEpisodeDoc } from '../lib/asset-extract.js'
 import * as store from '../lib/store.js'
 
 let passed = 0
@@ -99,6 +100,38 @@ test('老格式走原解析：场次与台词不回归', () => {
   assert.equal(scenes.length, 1)
   assert.equal(scenes[0].location, '实验室')
   assert.deepEqual(scenes[0].characters.sort(), ['海拉', '韩萧'].sort())
+})
+
+/* ---------- 资产候选提取（asset-extract） ---------- */
+
+const PANEL = `## 场景：内景-实验室-夜
+
+姓名：韩萧
+模板：NPC
+总等级：1
+阶位：F（凡人）
+韩萧：这是真台词。
+`
+
+test('资产提取：面板键值行不算角色', () => {
+  const r = parseEpisodeDoc(PANEL, { order: 1 })
+  assert.deepEqual(r.characters.map((c) => c.name), ['韩萧'])
+})
+
+test('资产提取：九字段只出真人说话人，场景/道具不瞎猜', () => {
+  const r = parseEpisodeDoc(EP, { order: 1, knownNames: ['海拉', '韩萧'] })
+  assert.deepEqual(r.characters.map((c) => c.name), ['海拉'])
+  assert.equal(r.scenes.length, 0)
+  assert.equal(r.props.length, 0)
+})
+
+test('资产提取：九字段没卡名时不把语气注解当人名', () => {
+  const text = `### SH01 ｜ 0:00–0:05 ｜ 5.0s ｜ 近景 · 固定
+
+【声音】对白（破音）：「二十四号……活过来了！」
+`
+  const r = parseEpisodeDoc(text, { order: 1 })
+  assert.equal(r.characters.length, 0)
 })
 
 console.log(`\n${passed} passed${process.exitCode ? ' / 有失败' : ', 0 failed'}`)
