@@ -741,19 +741,74 @@ window.__ModuleLoader__.load({
     /* ------------------------------------------------------ 剧本场次解析（只读） */
 
     // 与宿主 store.parseScenes 的约定保持一致：`## 场景 N：内景 - 地点 - 夜`。
+    // fork-3（本 fork 新增）：同时识别九字段场次行 `## S01 ｜ 0:00–0:54 ｜ 冷白实验室`（见 NINE_SCENE_RE）。
     // P1 只做「只读分块渲染」降级（N-9：本轮不开场次级写接口）。
     const SCENE_RE = /^##\s*场景\s*(\d*)\s*[：:]\s*(.*)$/
+    // fork-3（本 fork 新增）：九字段剧本的场次行 `## S01 ｜ 0:00–0:54 ｜ 冷白实验室`。
+    // 与宿主 lib/ninefield.js 的 SCENE_HEAD 保持一致；两种格式可混用，逐行匹配。
+    const NINE_SCENE_RE = /^##\s*(S\d+)\s*｜\s*([^｜]*)\s*｜\s*(.+?)\s*$/
+    // 九字段的声音行：`【声音-台词】对白（韩萧）：「…」`；说话人只认带括号的标注。
+    const SOUND_LINE_RE = /^【声音(?:[-－][^】]*)?】\s*(.+)$/
+    const SOUND_SPEAKER_RE = /(?:对白|旁白|画外音|广播|系统音|台词)（([^）]{1,12})）/g
+    // 括号里这些不是人名（语气注解），与宿主 ninefield.js 的判定一致。
+    const NOISE_SPEAKERS = new Set(['独白', '未标注', '破音', '气声', '画外', '旁白', '画外音'])
+    // 从「（林维贤，平，不带情绪）」这类注解里认人：优先项目人物卡名，其次取第一段做形状校验。
+    const PRONOUN_SPEAKERS = new Set(['她', '他', '我', '你', '它', '众人', '所有人', '系统'])
+    const TONE_WORDS = new Set(['平静', '嘶哑', '低声', '高声', '轻', '低', '慢', '快', '冷淡', '急促', '颤抖', '沙哑', '哽咽', '机械', '平淡', '疲惫'])
+    function resolveSpeakerName(raw, known) {
+      const note = String(raw || '').trim()
+      if (!note) return ''
+      const names = Array.isArray(known) ? known.filter((name) => typeof name === 'string' && name.trim()) : []
+      // 有项目人物卡时只在卡名里认人：注解里的「平静／嘶哑／低声」这类语气词一律不算说话人。
+      if (names.length) {
+        let picked = ''
+        for (const name of names) {
+          if (note.indexOf(name) >= 0 && name.length > picked.length) picked = name
+        }
+        return picked
+      }
+      const head = note.split(/[，,、；;（(]/)[0].trim()
+      if (!head || head.length < 2 || head.length > 6) return ''
+      if (!/^[\u4e00-\u9fa5·]+$/.test(head)) return ''
+      if (NOISE_SPEAKERS.has(head) || PRONOUN_SPEAKERS.has(head)) return ''
+      if (TONE_WORDS.has(head)) return ''
+      return head
+    }
     const DIALOGUE_RE = /^\s*([\u4e00-\u9fa5A-Za-z0-9_·]{1,12})\s*[：:]\s*(\S.*)$/
     const NON_CHARACTER = ['动作', '转场', '旁白', '画面', '场景', '音效']
 
-    function parseEpisodeScenes(text) {
+    function parseEpisodeScenes(text, knownNames) {
       const source = String(text || '')
+      // 人物卡名（最长优先）用于把「（林维贤，平，不带情绪）」这类注解认成人名。
+      const known = Array.isArray(knownNames)
+        ? knownNames.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()).sort((a, b) => b.length - a.length)
+        : []
+      const namesKey = known.join('|')
       // P2-8 性能：场次解析结果按文本缓存（面板每次渲染都会调用，100 集/长剧本避免重复解析）。
-      if (source === sceneCache.text) return sceneCache.scenes
+      if (source === sceneCache.text && namesKey === sceneCache.namesKey) return sceneCache.scenes
       const scenes = []
       let current = null
       for (const raw of source.split(/\r?\n/)) {
         const line = raw.trim()
+        // 九字段场次：`## S01 ｜ 0:00–0:54 ｜ 冷白实验室`（时间码在场次名位置）
+        const nine = line.match(NINE_SCENE_RE)
+        if (nine) {
+          const timeRange = (nine[2] || '').trim()
+          const label = (nine[3] || '').trim() || '未命名场次'
+          current = {
+            no: nine[1] || String(scenes.length + 1),
+            slug: label,
+            interior: false,
+            location: label,
+            time: timeRange,
+            lines: [],
+            characters: [],
+            dialogueCount: 0,
+            nineField: true,
+          }
+          scenes.push(current)
+          continue
+        }
         const match = line.match(SCENE_RE)
         if (match) {
           const slug = (match[2] || '').trim() || '未命名场次'
@@ -773,17 +828,32 @@ window.__ModuleLoader__.load({
         }
         if (!current || !line) continue
         current.lines.push(raw)
-        const dialogue = line.match(DIALOGUE_RE)
+        // 九字段剧本的台词只认【声音-台词】行；`名字：台词` 那种老写法在本格式里
+        // 多半是「表演：气声…」「姓名: 韩萧」这类键值行，放开会造出一堆假角色。
+        const dialogue = current.nineField ? null : line.match(DIALOGUE_RE)
         if (dialogue && !NON_CHARACTER.includes(dialogue[1])) {
           current.dialogueCount += 1
           if (!current.characters.includes(dialogue[1])) current.characters.push(dialogue[1])
         }
+        // 九字段声音行：`对白（韩萧）：「…」` / `广播（系统音）：「…」`；语气注解不算人。
+        const sound = line.match(SOUND_LINE_RE)
+        if (sound) {
+          SOUND_SPEAKER_RE.lastIndex = 0
+          let hit
+          while ((hit = SOUND_SPEAKER_RE.exec(sound[1])) !== null) {
+            const name = resolveSpeakerName(hit[1], known)
+            if (!name) continue
+            current.dialogueCount += 1
+            if (!current.characters.includes(name)) current.characters.push(name)
+          }
+        }
       }
       sceneCache.text = source
+      sceneCache.namesKey = namesKey
       sceneCache.scenes = scenes
       return scenes
     }
-    const sceneCache = { text: null, scenes: [] }
+    const sceneCache = { text: null, namesKey: null, scenes: [] }
 
     /* --------- v0.10（task-84）：分镜保存合并（保留 host 未返回的未知/add-only 字段） */
     // host 返回为权威：只把 prev 中存在、host 结果**缺失**的键补回；
@@ -12877,7 +12947,7 @@ dialog.ad-modal-backdrop[data-asset-chip-lightbox='true']::backdrop{background:c
       }
       const suggestSegments = (mode) => {
         const blocks = (() => { try { return parseEpisodeBlocks(episodeText) } catch { return { scenes: [] } } })()
-        if (!blocks.scenes.length) { setSegmentNote('当前集没有可识别场次（需「## 场景 N：内景-地点-时间」）；可先在剧本页补场次'); return }
+        if (!blocks.scenes.length) { setSegmentNote('当前集没有可识别场次（需「## 场景 N：内景-地点-时间」或「## S01 ｜ 时间码 ｜ 地点」）；可先在剧本页补场次'); return }
         const brief = briefOfEpisode()
         const suggested = mode === 'keyframes' ? suggestSegmentsByKeyVisuals(blocks, brief, { episode: episodeOrder }) : suggestSegmentsFromScenes(blocks, { episode: episodeOrder })
         const previous = normalizeSegmentRecords(segmentsOf(), episodeOrder)
@@ -20096,7 +20166,7 @@ wbGenStatus === 'sent' && Date.now() - wbGenSentAt < 5000 ? h('span', { classNam
           ['世界观', `${world.length} 条`],
           ['本剧记忆', `${memory.length} 条（未回收 ${memory.filter((m) => m.status === 'open').length}）`],
         ]
-        const episodeSceneCount = parseEpisodeScenes(episodeText).length
+        const episodeSceneCount = parseEpisodeScenes(episodeText, (characters || []).map((card) => card && card.name)).length
         const episodeLineCount = episodeText ? episodeText.split(/\r?\n/).length : 0
         const episodeCharCount = episodeText.replace(/\s/g, '').length
         return { receipts, episodeSceneCount, episodeLineCount, episodeCharCount }
@@ -20501,7 +20571,7 @@ wbGenStatus === 'sent' && Date.now() - wbGenSentAt < 5000 ? h('span', { classNam
       }
       const renderRevampReading = () => {
         const scenes = revampParsed.scenes
-        if (!scenes.length) return h(RevEmpty, { title: '还没有场次', desc: '按「## 场景 N：内景-地点-时间」识别', next: '可切「原文编辑」补场次标题' })
+        if (!scenes.length) return h(RevEmpty, { title: '还没有场次', desc: '按「## 场景 N：内景-地点-时间」或「## S01 ｜ 0:00–0:54 ｜ 地点」识别', next: '可切「原文编辑」补场次标题' })
         const selectedReadingIndex = -1
         const visibleScenes = scenes
         const readingSceneIndexOf = (visibleIndex) => visibleIndex
@@ -23033,7 +23103,7 @@ wbGenStatus === 'sent' && Date.now() - wbGenSentAt < 5000 ? h('span', { classNam
                   : emptyState({ key: 'dialogue-empty', title: '还没有台词数据', description: '从分集剧本自动抽取「角色：台词」，并生成可交付的配音稿。', next: '点上方「刷新台词」开始', actions: [{ label: '刷新台词', onClick: loadDialogue, disabled: busy }] })),
             )
           } else {
-          const scenes = parseEpisodeScenes(episodeText)
+          const scenes = parseEpisodeScenes(episodeText, (characters || []).map((card) => card && card.name))
           const episodeIsLoaded = loadedEpisodeOrder === (Number(episodeOrder) || 1)
           body.push(
             h('div', { key: 'ep' },
@@ -23089,7 +23159,7 @@ wbGenStatus === 'sent' && Date.now() - wbGenSentAt < 5000 ? h('span', { classNam
                             `${scene.characters.length ? ' · ' + scene.characters.join('、') : ''} · ${scene.lines.length} 行`),
                           h('div', { className: 'ad-scene-line' },
                             scene.lines.join('\n').slice(0, 240) + (scene.lines.join('\n').length > 240 ? '…' : ''))))),
-                    h('div', { className: 'ad-path' }, '按「## 场景 N：内景/外景 - 地点 - 时间」自动识别；P1 仅做只读预览（N-9 降级，场次级结构化编辑列 P2）。'))
+                    h('div', { className: 'ad-path' }, '按「## 场景 N：内景/外景 - 地点 - 时间」或「## S01 ｜ 0:00–0:54 ｜ 地点」自动识别；P1 仅做只读预览（N-9 降级，场次级结构化编辑列 P2）。'))
                 : (episodeText.trim()
                     ? h('div', { className: 'ad-path' }, '未识别到「## 场景 …」标题；在正文中加入场次标题后会自动分块预览。')
                     : null),
