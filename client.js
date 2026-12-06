@@ -747,6 +747,36 @@ window.__ModuleLoader__.load({
     // fork-3（本 fork 新增）：九字段剧本的场次行 `## S01 ｜ 0:00–0:54 ｜ 冷白实验室`。
     // 与宿主 lib/ninefield.js 的 SCENE_HEAD 保持一致；两种格式可混用，逐行匹配。
     const NINE_SCENE_RE = /^##\s*(S\d+)\s*｜\s*([^｜]*)\s*｜\s*(.+?)\s*$/
+    // fork-3（续）：九字段场次标题第三段是「场名」（如「两分四十五秒」），真实地点只写在
+    // 剧本开头的「## §3 场次表」里：| S01 | 0:00–0:54 | 54s | 12 | 实验室 | … |。
+    // 场名带「（54s / 12 镜）」这类元信息时先剥掉，再按场次号回填地点标签。
+    function stripSceneMeta(label) {
+      const text = String(label == null ? '' : label).trim()
+      if (!text) return ''
+      const cut = text.replace(/[（(][^（）()]*\d[^（）()]*[）)]\s*$/, '').trim()
+      return cut || text
+    }
+    function parseSceneTable(text) {
+      const map = new Map()
+      let header = null
+      for (const raw of String(text == null ? '' : text).split(/\r?\n/)) {
+        const line = raw.trim()
+        if (!line.startsWith('|')) { header = null; continue }
+        const cells = line.replace(/^\|/, '').replace(/\|$/, '').split('|').map((cell) => cell.replace(/<br\s*\/?>/gi, ' ').trim())
+        if (!header) {
+          if (cells.some((cell) => /^场次?$/.test(cell)) && cells.some((cell) => cell.indexOf('地点') >= 0)) header = cells
+          continue
+        }
+        const no = String(cells[0] || '').replace(/[*\s]/g, '')
+        if (!/^S\d+$/i.test(no)) continue
+        const pick = (re) => {
+          const index = header.findIndex((cell) => re.test(cell))
+          return index >= 0 ? String(cells[index] || '').trim() : ''
+        }
+        map.set(no.toUpperCase(), { location: pick(/地点/), time: pick(/^时间/), duration: pick(/^时长/), shots: pick(/镜数/), line: pick(/一句话/) })
+      }
+      return map
+    }
     // 九字段的声音行：`【声音-台词】对白（韩萧）：「…」`；说话人只认带括号的标注。
     const SOUND_LINE_RE = /^【声音(?:[-－][^】]*)?】\s*(.+)$/
     const SOUND_SPEAKER_RE = /(?:对白|旁白|画外音|广播|系统音|台词)（([^）]{1,12})）/g
@@ -794,11 +824,11 @@ window.__ModuleLoader__.load({
         const nine = line.match(NINE_SCENE_RE)
         if (nine) {
           const timeRange = (nine[2] || '').trim()
-          const label = (nine[3] || '').trim() || '未命名场次'
+          const label = stripSceneMeta(nine[3]) || '未命名场次'
           current = {
             no: nine[1] || String(scenes.length + 1),
             slug: label,
-            interior: false,
+            interior: null,
             location: label,
             time: timeRange,
             lines: [],
@@ -846,6 +876,17 @@ window.__ModuleLoader__.load({
             current.dialogueCount += 1
             if (!current.characters.includes(name)) current.characters.push(name)
           }
+        }
+      }
+      // 场次表里的「地点」才是取景地；场名只当标题（§3 表不存在时保持场名兜底）
+      const sceneTable = parseSceneTable(source)
+      if (sceneTable.size) {
+        for (const scene of scenes) {
+          if (!scene.nineField) continue
+          const row = sceneTable.get(String(scene.no).toUpperCase())
+          if (!row) continue
+          if (row.location) { scene.place = row.location; scene.location = row.location }
+          if (!scene.time && row.time) scene.time = row.time
         }
       }
       sceneCache.text = source
@@ -1050,6 +1091,82 @@ window.__ModuleLoader__.load({
       taskModels: {},
     }
 
+    /* ------------------- v0.16.321：生图/生视频接口（本机 ComfyUI / 远端 ComfyUI / LibTV） */
+    const GENERATION_BACKENDS = ['libtv', 'comfyui-local', 'comfyui-remote']
+    const GENERATION_BACKEND_LABELS = { 'comfyui-local': '本机 ComfyUI', 'comfyui-remote': '远端 ComfyUI', libtv: 'LibTV' }
+    const COMFYUI_DEFAULT_LOCAL_URL = 'http://127.0.0.1:8188'
+    const COMFYUI_SETTINGS_KEYS = ['local', 'remote', 'workflowRoot', 'imageWorkflow', 'videoWorkflowI2V', 'videoWorkflowT2V', 'patchSize', 'patchDuration']
+    function generationBackendLabelOf(backend) {
+      return GENERATION_BACKEND_LABELS[String(backend || '').trim().toLowerCase()] || String(backend || '').trim() || '自动'
+    }
+    /** ComfyUI 后端没有画布概念：不需要项目画布绑定。 */
+    function generationBackendNeedsCanvas(backend) {
+      const id = String(backend || '').trim().toLowerCase()
+      return !(id === 'comfyui-local' || id === 'comfyui-remote')
+    }
+    function normalizeComfyuiEndpointClient(raw) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+      const out = {}
+      for (const key of ['url', 'token']) {
+        if (raw[key] === undefined) continue
+        const text = raw[key] == null ? '' : String(raw[key]).trim()
+        if (!text) { out[key] = ''; continue }
+        if (text.length > (key === 'url' ? 500 : 300)) return null
+        if (key === 'url' && !/^https?:\/\/\S+$/i.test(text)) return null
+        out[key] = text
+      }
+      return Object.keys(out).length ? out : null
+    }
+    function normalizeComfyuiClientSettings(raw) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+      const out = {}
+      for (const key of COMFYUI_SETTINGS_KEYS) {
+        if (raw[key] === undefined) continue
+        if (key === 'local' || key === 'remote') {
+          const endpoint = normalizeComfyuiEndpointClient(raw[key])
+          if (endpoint) out[key] = endpoint
+          continue
+        }
+        if (key === 'patchSize' || key === 'patchDuration') { out[key] = raw[key] === true; continue }
+        const text = raw[key] == null ? '' : String(raw[key]).trim()
+        if (text) out[key] = text.slice(0, 1000)
+      }
+      return Object.keys(out).length ? out : null
+    }
+    /** 面板/设置页共用的 ComfyUI 设置读取（带默认值，不改写 settings）。 */
+    function comfyuiSettingsOf(settings) {
+      const raw = settings && settings.comfyui && typeof settings.comfyui === 'object' ? settings.comfyui : {}
+      const endpoint = (value) => (value && typeof value === 'object' ? { url: String(value.url || ''), token: String(value.token || '') } : { url: '', token: '' })
+      return {
+        local: endpoint(raw.local),
+        remote: endpoint(raw.remote),
+        workflowRoot: String(raw.workflowRoot || ''),
+        imageWorkflow: String(raw.imageWorkflow || ''),
+        videoWorkflowI2V: String(raw.videoWorkflowI2V || ''),
+        videoWorkflowT2V: String(raw.videoWorkflowT2V || ''),
+        patchSize: raw.patchSize !== false,
+        patchDuration: raw.patchDuration !== false,
+      }
+    }
+    /**
+     * 资产卡生图/批量生成用的实际接口：显式选择 > 设置里的生图/生视频接口 > 自动
+     * （本机 ComfyUI 连通优先，否则 activeBackend，最后回退 libtv）。
+     */
+    function assetGenerateBackendOf(settings, info, kind) {
+      const explicit = settings ? String((kind === 'video' ? settings.videoBackend : settings.imageBackend) || '').trim().toLowerCase() : ''
+      if (GENERATION_BACKENDS.includes(explicit)) return explicit
+      const list = info && Array.isArray(info.backends) ? info.backends : []
+      const okIds = new Set(list.filter((item) => item && item.ok === true).map((item) => String(item.id || '').toLowerCase()))
+      const comfy = comfyuiSettingsOf(settings)
+      if (comfy.local.url && (okIds.size === 0 || okIds.has('comfyui-local'))) return 'comfyui-local'
+      const active = info && typeof info.activeBackend === 'string' ? info.activeBackend.trim().toLowerCase() : ''
+      if (GENERATION_BACKENDS.includes(active) && active !== 'comfyui-remote') return active
+      for (const id of ['comfyui-local', 'libtv', 'comfyui-remote']) {
+        if (okIds.has(id)) return id
+      }
+      return 'libtv'
+    }
+
     // promptTemplates 为 Record<string, string>；以下为约定键（未知键原样保留）。
     const PROMPT_TEMPLATE_KEYS = [
       ['outline', '分集大纲'],
@@ -1246,6 +1363,20 @@ window.__ModuleLoader__.load({
         const backendText = typeof rawCanvasBackend === 'string' ? rawCanvasBackend.trim().toLowerCase() : ''
         if (backendText === 'libtv' || backendText === 'neowow') out.canvasBackend = backendText
         else delete out.canvasBackend
+      }
+      // v0.16.321：生图/生视频接口 add-only（旧 settings 无键→不引入该键，payload/字节不变）
+      for (const field of ['imageBackend', 'videoBackend']) {
+        const raw = value[field]
+        if (raw === undefined) continue
+        const text = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+        if (GENERATION_BACKENDS.includes(text)) out[field] = text
+        else delete out[field]
+      }
+      const rawComfyui = value.comfyui
+      if (rawComfyui !== undefined) {
+        const comfyui = normalizeComfyuiClientSettings(rawComfyui)
+        if (comfyui) out.comfyui = comfyui
+        else delete out.comfyui
       }
       return out
     }
@@ -6454,8 +6585,13 @@ dialog.ad-modal-backdrop[data-asset-chip-lightbox='true']::backdrop{background:c
     function parseEpisodeTitle(text) {
       const source = String(text == null ? '' : text)
       const match = source.match(/^#\s*第\s*(\d{1,4})\s*集\s*(.*)$/m)
-      if (!match) return { episodeNo: 0, title: '' }
-      return { episodeNo: Number(match[1]) || 0, title: String(match[2] || '').trim() }
+      if (match) return { episodeNo: Number(match[1]) || 0, title: String(match[2] || '').trim() }
+      // fork-3（续）：九字段剧本首行是「# EP01 剧本 ·《初生》 v3.7 · 纯剧本版」
+      const ep = source.match(/^#\s*(?:EP|ep)\s*(\d{1,4})\b(.*)$/m)
+      if (!ep) return { episodeNo: 0, title: '' }
+      const rest = String(ep[2] || '').replace(/^\s*[·・、:：|\-—]\s*/, '').trim()
+      const book = rest.match(/《([^》]+)》/)
+      return { episodeNo: Number(ep[1]) || 0, title: (book ? book[1].trim() : rest) || '' }
     }
     const REVAMP_SCENE_RE = /^##\s*场景\s*(\d*)\s*[：:]\s*(.*)$/
     function parseEpisodeBlocks(text) {
@@ -6471,6 +6607,27 @@ dialog.ad-modal-backdrop[data-asset-chip-lightbox='true']::backdrop{background:c
         const line = raw.trim()
         if (!line) continue
         const sceneMatch = line.match(REVAMP_SCENE_RE)
+        // fork-3（续）：九字段场次「## S01 ｜ 0:00–0:54 ｜ 场名」；此前只认「## 场景 N：」，
+        // 导致段/场次树与「按场景拆分」对九字段剧本一律报「找不到场次」。
+        const nineMatch = sceneMatch ? null : line.match(NINE_SCENE_RE)
+        if (nineMatch) {
+          const label = stripSceneMeta(nineMatch[3]) || '未命名场次'
+          current = {
+            no: nineMatch[1] || String(scenes.length + 1),
+            slug: label,
+            interior: null,
+            location: label,
+            time: (nineMatch[2] || '').trim(),
+            startLine: i + 1,
+            endLine: i + 1,
+            startOffset: lineStart,
+            endOffset: lineStart + raw.length,
+            blocks: [],
+            nineField: true,
+          }
+          scenes.push(current)
+          continue
+        }
         if (sceneMatch) {
           const slug = (sceneMatch[2] || '').trim() || '未命名场次'
           const parts = slug.split(/\s*[-－—]\s*/)
@@ -6499,6 +6656,17 @@ dialog.ad-modal-backdrop[data-asset-chip-lightbox='true']::backdrop{background:c
         current.blocks.push({ type, line: i + 1, startOffset: lineStart, endOffset: lineStart + raw.length, raw })
         current.endLine = i + 1
         current.endOffset = lineStart + raw.length
+      }
+      // §3 场次表优先提供真实地点
+      const sceneTable = parseSceneTable(source)
+      if (sceneTable.size) {
+        for (const scene of scenes) {
+          if (!scene.nineField) continue
+          const row = sceneTable.get(String(scene.no).toUpperCase())
+          if (!row || !row.location) continue
+          scene.place = row.location
+          scene.location = row.location
+        }
       }
       return { title: parseEpisodeTitle(source).title, episodeNo: parseEpisodeTitle(source).episodeNo, scenes }
     }
@@ -8147,6 +8315,11 @@ dialog.ad-modal-backdrop[data-asset-chip-lightbox='true']::backdrop{background:c
       const [diagAgentsBusy, setDiagAgentsBusy] = React.useState(false)
       const [diagPing, setDiagPing] = React.useState(null)
       const [diagPingBusy, setDiagPingBusy] = React.useState(false)
+      // v0.16.321：生图/生视频接口区（接口切换 + ComfyUI 连接/工作流；保存即生效）
+      const [generationNotice, setGenerationNotice] = React.useState('')
+      const [comfyuiWorkflows, setComfyuiWorkflows] = React.useState(null)
+      const [comfyuiWorkflowsBusy, setComfyuiWorkflowsBusy] = React.useState(false)
+      const [comfyuiWorkflowError, setComfyuiWorkflowError] = React.useState('')
       // RC-32（v0.16.138 / C3）：独立「画布工具」区（默认后端 + 连接状态 + 项目画布绑定）
       const [canvasToolBackends, setCanvasToolBackends] = React.useState(null)
       const [canvasToolStatus, setCanvasToolStatus] = React.useState({ state: 'idle', data: null, error: '' })
@@ -8423,6 +8596,142 @@ dialog.ad-modal-backdrop[data-asset-chip-lightbox='true']::backdrop{background:c
         }
       }
 
+      /* --------------- v0.16.321：生图/生视频接口（本机 ComfyUI / 远端 ComfyUI / LibTV 快速切换） --------------- */
+      const saveGenerationSettings = async (patch) => {
+        const base = normalizeSettings(settings)
+        const next = { ...base, comfyui: { ...(base.comfyui && typeof base.comfyui === 'object' ? base.comfyui : {}) } }
+        for (const field of ['imageBackend', 'videoBackend']) {
+          if (!Object.prototype.hasOwnProperty.call(patch, field)) continue
+          const value = String(patch[field] || '').trim().toLowerCase()
+          if (GENERATION_BACKENDS.includes(value)) next[field] = value
+          else delete next[field]
+        }
+        if (patch.comfyui && typeof patch.comfyui === 'object') {
+          const merged = { ...next.comfyui }
+          for (const [key, value] of Object.entries(patch.comfyui)) {
+            if (key === 'local' || key === 'remote') {
+              merged[key] = { ...(merged[key] && typeof merged[key] === 'object' ? merged[key] : {}), ...value }
+              continue
+            }
+            if (value === '' || value == null) delete merged[key]
+            else merged[key] = value
+          }
+          const normalized = normalizeComfyuiClientSettings(merged)
+          if (normalized) next.comfyui = normalized
+          else delete next.comfyui
+        }
+        try {
+          const result = await saveSettingsPayload(next)
+          setSettings(normalizeSettings(result && result.settings ? result.settings : next))
+          setError('')
+          setGenerationNotice('已保存：生图接口 ' + generationBackendLabelOf((result && result.settings ? result.settings : next).imageBackend || 'auto') + ' · 生视频接口 ' + generationBackendLabelOf((result && result.settings ? result.settings : next).videoBackend || 'auto'))
+          setTimeout(() => { try { setGenerationNotice('') } catch (error) { /* 忽略 */ } }, 2500)
+          return true
+        } catch (error) {
+          setError('保存生图接口设置失败：' + String((error && error.message) || '未知错误'))
+          return false
+        }
+      }
+      const comfyuiView = comfyuiSettingsOf(settings)
+      const comfyuiBackendInfo = (id) => {
+        const list = diagBackends && Array.isArray(diagBackends.backends) ? diagBackends.backends : []
+        return list.find((item) => String(item && item.id || '').toLowerCase() === id) || null
+      }
+      const generationBackendRowOf = (label, field, value) => h('div', { className: 'ad-row', style: { flexWrap: 'wrap', gap: 8, marginTop: 4, alignItems: 'center' } },
+        h('span', { className: 'ad-sub', style: { minWidth: 84 } }, label),
+        h('select', {
+          className: 'ad-select',
+          'aria-label': label,
+          'data-generation-backend': field,
+          value: value || '',
+          onChange: (e) => { const next = e.target.value; saveGenerationSettings({ [field]: next }).catch(() => {}) },
+        },
+          h('option', { value: '' }, '自动（配了本机 ComfyUI 就用本机，否则 LibTV）'),
+          h('option', { value: 'comfyui-local' }, '本机 ComfyUI（不扣积分）'),
+          h('option', { value: 'comfyui-remote' }, '远端 ComfyUI'),
+          h('option', { value: 'libtv' }, 'LibTV（云端）')),
+        h('span', { className: 'ad-sub' }, '当前生效：' + generationBackendLabelOf(value)))
+      const comfyuiEndpointEditorOf = (key, label) => {
+        const view = comfyuiView[key]
+        return h('div', { className: 'ad-form-group', key: 'comfy-' + key, 'data-comfyui-endpoint': key, style: { paddingLeft: 8 } },
+          h('div', { className: 'ad-sub' }, label),
+          h('div', { className: 'ad-row', style: { flexWrap: 'wrap', gap: 8, marginTop: 4 } },
+            h('input', {
+              className: 'ad-input',
+              style: { flex: '1 1 260px', minWidth: 200 },
+              'aria-label': label + ' 服务地址',
+              placeholder: key === 'local' ? COMFYUI_DEFAULT_LOCAL_URL : 'http://<远端地址>:8188',
+              defaultValue: view.url,
+              'data-comfyui-url': key,
+              onBlur: (e) => { const url = String(e.target.value || '').trim(); if (url !== view.url) saveGenerationSettings({ comfyui: { [key]: { url } } }).catch(() => {}) },
+            }),
+            h('input', {
+              className: 'ad-input',
+              style: { flex: '0 1 180px', minWidth: 140 },
+              'aria-label': label + ' 访问 Token（可空）',
+              placeholder: 'Token（可空）',
+              defaultValue: view.token,
+              'data-comfyui-token': key,
+              type: 'password',
+              onBlur: (e) => { const token = String(e.target.value || '').trim(); if (token !== view.token) saveGenerationSettings({ comfyui: { [key]: { token } } }).catch(() => {}) },
+            })),
+          (() => {
+            const info = comfyuiBackendInfo('comfyui-' + key)
+            if (!info) return h('div', { className: 'ad-hint-next', 'data-comfyui-state': 'unknown' }, '连接状态：未探测（点上方「探测后端」）')
+            return h('div', { className: info.ok ? 'ad-ok' : 'ad-warn', 'data-comfyui-state': info.ok ? 'connected' : 'down' }, info.ok ? '连接正常' : ('不可用：' + String(info.detail || info.reason || '地址未填或服务未启动')))
+          })())
+      }
+      const renderGenerationBackendSection = () => h('div', { className: 'ad-form-group', key: 'st-generation-backend', 'data-generation-backend-section': 'true' },
+        h('div', { className: 'ad-sec' }, '生图 / 生视频接口'),
+        h('div', { className: 'ad-hint-next' }, '资产卡生图、批量分镜图、分镜视频默认走这里选的接口；ComfyUI 不需要绑定画布，LibTV 仍走云端画布。单镜想换接口时，在资产卡「生图对接」里临时切换即可。'),
+        generationBackendRowOf('生图接口', 'imageBackend', settings && settings.imageBackend),
+        generationBackendRowOf('生视频接口', 'videoBackend', settings && settings.videoBackend),
+        h('div', { className: 'ad-row', style: { flexWrap: 'wrap', gap: 8, marginTop: 8 } },
+          h('button', { type: 'button', className: 'ad-btn ad-sm', 'data-generation-backend-probe': 'true', onClick: () => { probeDiagnosticBackends().catch(() => {}) } }, '探测所有接口连接'),
+          h('span', { className: 'ad-sub' }, '本机默认 ' + COMFYUI_DEFAULT_LOCAL_URL)),
+        generationNotice ? h('div', { className: 'ad-ok', role: 'status', 'data-generation-backend-notice': 'true' }, generationNotice) : null,
+        h('div', { className: 'ad-sec', style: { marginTop: 10 } }, 'ComfyUI 连接'),
+        comfyuiEndpointEditorOf('local', '本机 ComfyUI'),
+        comfyuiEndpointEditorOf('remote', '远端 ComfyUI'),
+        h('div', { className: 'ad-sec', style: { marginTop: 10 } }, 'ComfyUI 工作流'),
+        h('div', { className: 'ad-hint-next' }, '工作流目录填 ComfyUI 的 user\\default\\workflows；留空则用内置默认（图像 Qwen-Image-2512-4步 / 视频 Wan2.2 I2V、T2V 4步加速）。工作流可留空：留空 = 按类型自动挑默认。'),
+        h('div', { className: 'ad-row', style: { flexWrap: 'wrap', gap: 8, marginTop: 4 } },
+          h('input', {
+            className: 'ad-input', style: { flex: '1 1 420px', minWidth: 240 },
+            'aria-label': 'ComfyUI 工作流目录', 'data-comfyui-workflow-root': 'true',
+            placeholder: '例如 G:\\AI\\ComfyUI\\user\\default\\workflows',
+            defaultValue: comfyuiView.workflowRoot,
+            onBlur: (e) => { const workflowRoot = String(e.target.value || '').trim(); if (workflowRoot !== comfyuiView.workflowRoot) saveGenerationSettings({ comfyui: { workflowRoot } }).catch(() => {}) },
+          }),
+          h('button', { type: 'button', className: 'ad-btn ad-sm', 'data-comfyui-workflow-refresh': 'true', onClick: () => { loadComfyuiWorkflows().catch(() => {}) } }, comfyuiWorkflowsBusy ? '读取中…' : '读取工作流列表')),
+        h('div', { className: 'ad-row', style: { flexWrap: 'wrap', gap: 8, marginTop: 6 } },
+          h('label', { className: 'ad-sub', style: { display: 'flex', gap: 4, alignItems: 'center' } },
+            h('input', { type: 'checkbox', 'data-comfyui-patch-size': 'true', checked: comfyuiView.patchSize, onChange: (e) => { saveGenerationSettings({ comfyui: { patchSize: e.target.checked === true } }).catch(() => {}) } }),
+            '按画幅自动改宽高'),
+          h('label', { className: 'ad-sub', style: { display: 'flex', gap: 4, alignItems: 'center' } },
+            h('input', { type: 'checkbox', 'data-comfyui-patch-duration': 'true', checked: comfyuiView.patchDuration, onChange: (e) => { saveGenerationSettings({ comfyui: { patchDuration: e.target.checked === true } }).catch(() => {}) } }),
+            '按设置时长自动改帧数')),
+        comfyuiWorkflowError ? h('div', { className: 'ad-err', role: 'alert' }, comfyuiWorkflowError) : null,
+        (() => {
+          const pickerOf = (label, field, value) => h('div', { className: 'ad-row', style: { flexWrap: 'wrap', gap: 8, marginTop: 6, alignItems: 'center' } },
+            h('span', { className: 'ad-sub', style: { minWidth: 84 } }, label),
+            h('select', {
+              className: 'ad-select',
+              style: { flex: '1 1 320px', minWidth: 220 },
+              'aria-label': label,
+              'data-comfyui-workflow': field,
+              value: value || '',
+              onChange: (e) => { const next = e.target.value; saveGenerationSettings({ comfyui: { [field]: next } }).catch(() => {}) },
+            },
+              h('option', { value: '' }, '自动（内置默认）'),
+              (comfyuiWorkflows || []).map((item) => h('option', { key: item.relPath, value: item.relPath }, item.relPath))),
+            value ? h('span', { className: 'ad-sub' }, '已指定') : h('span', { className: 'ad-sub' }, '自动'))
+          return h('div', null,
+            pickerOf('图像工作流', 'imageWorkflow', comfyuiView.imageWorkflow),
+            pickerOf('I2V 视频工作流', 'videoWorkflowI2V', comfyuiView.videoWorkflowI2V),
+            pickerOf('T2V 视频工作流', 'videoWorkflowT2V', comfyuiView.videoWorkflowT2V))
+        })())
+
       const saveSettings = async () => {
         if (!settings || busy) return
         setTaskModelError('')
@@ -8533,6 +8842,24 @@ dialog.ad-modal-backdrop[data-asset-chip-lightbox='true']::backdrop{background:c
           setDiagBackends({ backends: [], degraded: true, note: '后端探测失败：' + err.message + '（不阻塞）' })
         } finally {
           setDiagBackendsBusy(false)
+        }
+      }
+
+      // v0.16.321：读取 ComfyUI 工作流目录（只读；面板里手动更换默认工作流用）
+      const loadComfyuiWorkflows = async () => {
+        if (comfyuiWorkflowsBusy) return
+        setComfyuiWorkflowsBusy(true)
+        setComfyuiWorkflowError('')
+        try {
+          const result = await api('comfyui-workflows', {})
+          const list = result && Array.isArray(result.workflows) ? result.workflows : []
+          setComfyuiWorkflows(list)
+          if (!list.length) setComfyuiWorkflowError(result && result.reason === 'no-root' ? '先填工作流目录再读取' : '工作流目录里没有 .json 文件')
+        } catch (err) {
+          setComfyuiWorkflows([])
+          setComfyuiWorkflowError('读取工作流列表失败：' + String((err && err.message) || '未知错误'))
+        } finally {
+          setComfyuiWorkflowsBusy(false)
         }
       }
 
@@ -8803,6 +9130,7 @@ dialog.ad-modal-backdrop[data-asset-chip-lightbox='true']::backdrop{background:c
         flash ? h('div', { className: 'ad-flash', role: 'status', 'aria-live': 'polite' }, flash) : null,
         error ? h('div', { className: 'ad-err', role: 'alert' }, error) : null,
         body,
+        renderGenerationBackendSection(),
         renderCanvasToolSection(),
         renderSkillManager(),
         h('details', { className: 'ad-form-group ad-settings-diag', key: 'st-diag' },
@@ -16035,6 +16363,9 @@ dialog.ad-modal-backdrop[data-asset-chip-lightbox='true']::backdrop{background:c
         if (list.some((item) => String(item || '').trim() === String(shotNumber || '').trim())) return true
         return String(task.shot || '').trim() === String(shotNumber || '').trim()
       }
+      // v0.16.321：分镜视频接口（设置里的生视频接口 > 自动；ComfyUI 走工作流，不需要画布绑定）
+      const wbVideoBackend = assetGenerateBackendOf(settings, assetCanvasInfo, 'video')
+      const wbVideoNeedsCanvas = generationBackendNeedsCanvas(wbVideoBackend)
       const wbVideoGate = () => {
         const shot = shots[wbShotIndex] || {}
         const reasons = []
@@ -16043,8 +16374,10 @@ dialog.ad-modal-backdrop[data-asset-chip-lightbox='true']::backdrop{background:c
         const gateParams = wbVideoParamsEffective()
         const gateRefCount = wbVideoReferenceImages().length
         if (gateParams.mode === 'singleImage2video' && gateRefCount === 0) reasons.push('图生视频需要 1 张参考图：请先为本镜绑定资产图，或切换到文生/全能参考')
-        if (wbVideoCanvas.state === 'loading' || wbVideoCanvas.state === 'idle') reasons.push('正在检查项目画布绑定')
-        else if (!wbVideoCanvas.bound) reasons.push(wbVideoCanvas.error || '项目未绑定 LibTV 画布')
+        if (wbVideoNeedsCanvas) {
+          if (wbVideoCanvas.state === 'loading' || wbVideoCanvas.state === 'idle') reasons.push('正在检查项目画布绑定')
+          else if (!wbVideoCanvas.bound) reasons.push(wbVideoCanvas.error || '项目未绑定 LibTV 画布')
+        }
         if (wbVideoTask && wbVideoActiveStatus(wbVideoTask.status) && Number(wbVideoTask.shotIndex) === wbShotIndex) reasons.push('当前镜头已有进行中的视频任务')
         return reasons
       }
@@ -16059,9 +16392,11 @@ dialog.ad-modal-backdrop[data-asset-chip-lightbox='true']::backdrop{background:c
       }
       React.useEffect(() => {
         if (tab !== 'storyboard' || !openTitle) { setWbVideoCanvas({ state: 'idle', bound: false, error: '' }); return undefined }
+        // v0.16.321：ComfyUI 视频不需要画布绑定，直接视为已就绪。
+        if (!wbVideoNeedsCanvas) { setWbVideoCanvas({ state: 'ready', bound: true, error: '' }); return undefined }
         let alive = true
         setWbVideoCanvas({ state: 'loading', bound: false, error: '' })
-        api('canvas-status', { title: openTitle, backend: 'libtv' }).then((result) => {
+        api('canvas-status', { title: openTitle, backend: assetCanvasBackendOf(settings, assetCanvasInfo) }).then((result) => {
           if (!alive) return
           const binding = result && result.binding && typeof result.binding === 'object' ? result.binding : null
           setWbVideoCanvas({ state: 'ready', bound: Boolean(binding && binding.ok === true), error: binding && binding.ok === true ? '' : '项目未绑定 LibTV 画布：请先在项目设置/生成页绑定画布' })
@@ -16070,7 +16405,7 @@ dialog.ad-modal-backdrop[data-asset-chip-lightbox='true']::backdrop{background:c
           setWbVideoCanvas({ state: 'error', bound: false, error: 'LibTV 画布状态读取失败：' + String((error && error.message) || '请重试') })
         })
         return () => { alive = false }
-      }, [tab, openTitle])
+      }, [tab, openTitle, wbVideoBackend])
       const openWbVideoPreview = async () => {
         if (wbVideoBusy) return
         const reasons = wbVideoGate()
@@ -20519,6 +20854,20 @@ wbGenStatus === 'sent' && Date.now() - wbGenSentAt < 5000 ? h('span', { classNam
       const revampEpisodeNo = Number(episodeOrder) || 1
       const revampEpisodeTitle = typeof episodeTitleCache[revampEpisodeNo] === 'string' ? episodeTitleCache[revampEpisodeNo] : ''
       const revampParsed = (() => { try { return parseEpisodeBlocks(episodeText) } catch { return { title: '', episodeNo: 0, scenes: [] } } })()
+      /* v0.16.321：九字段分镜卡 / 场次块的折叠状态（分镜卡默认折叠、场次默认展开；「全部展开/全部折叠」一键切换）。 */
+      const [p15Fold, setP15Fold] = React.useState({ all: false, items: {} })
+      const p15FoldState = {
+        isOpen: (key, fallback) => {
+          const base = fallback === undefined ? false : fallback === true
+          return Object.prototype.hasOwnProperty.call(p15Fold.items, key) ? p15Fold.items[key] === true : (p15Fold.all ? true : base)
+        },
+        toggle: (key, fallback) => setP15Fold((prev) => {
+          const base = fallback === undefined ? false : fallback === true
+          const current = Object.prototype.hasOwnProperty.call(prev.items, key) ? prev.items[key] === true : (prev.all ? true : base)
+          return { all: prev.all, items: { ...prev.items, [key]: !current } }
+        }),
+        setAll: (value) => setP15Fold({ all: value === true, items: {} }),
+      }
       const renderRevampTree = (scope) => {
         return renderSegmentList()
       }
@@ -20571,6 +20920,82 @@ wbGenStatus === 'sent' && Date.now() - wbGenSentAt < 5000 ? h('span', { classNam
         p11LastBlockRef.current = { sceneNo, block }
         p11OpenComposer({ sceneNo, block, severity: kind })
       }
+      // 单行渲染：抽出成函数，供「逐行」与「分镜卡」两种排布复用。
+      const renderRevampBlock = (scene, block, si, bi) => {
+              const marks = p11MarksForBlock(scene.no, block)
+              const highlighted = Boolean(p11Highlight && Number(p11Highlight.line) === Number(block.line))
+              return h('div', {
+                key: 'rev-block-' + si + '-' + bi,
+                className: 'ad-rev-block',
+                'data-type': block.type,
+                'data-block-line': String(block.line),
+                'data-block-index': String(bi),
+                'data-highlight': highlighted ? '1' : '0',
+              },
+                h('span', { className: 'ad-rev-line' }, block.line),
+                block.type === 'dialogue' && p12DialoguePrefixOf(block.raw) ? h('span', { className: 'ad-rev-who ad-rev-dlg-char', 'data-p12-role-chip': 'true', 'data-p12-char': 'true' }, p12DialoguePrefixOf(block.raw)) : null,
+                block.type === 'transition' ? h('span', { className: 'ad-rev-block-text ad-rev-trans-pill', 'data-p12-transition-pill': 'true', 'data-p12-pill': 'true' }, block.raw) : h('span', { className: 'ad-rev-block-text' }, p14MentionNodes(block.type === 'dialogue' ? String(block.raw || '').slice(p12DialoguePrefixOf(block.raw).length) : block.raw)),
+                h('span', { className: 'ad-rev-gutter ad-p11-gutter', 'data-p11-gutter': 'true' }, marks),
+                h('span', { className: 'ad-rev-gutter' },
+                  h('button', { type: 'button', className: 'ad-btn ad-sm', title: '加建议批注', 'data-hf-ann-btn': 'true', disabled: reviewReadOnly, onClick: (event) => { p11LastBlockRef.current = { sceneNo: scene.no, block }; p11OpenComposer({ sceneNo: scene.no, block, severity: 'suggestion' }, event) } }, '批注')))
+      }
+      // P15：九字段剧本按 SH 归组，每镜一张小卡（动作/表情/视线/呼吸各自一行）。
+      const P15_SHOT_HEAD = /^###\s*((?:SH|S)\d+)\s*｜\s*([^｜]*?)\s*｜\s*([\d.]+\s*s)\s*｜\s*(.+?)\s*$/
+      const P15_FIELD = /^【([^】]{1,12})】\s*(.*)$/
+      const p15IsNineField = () => {
+        const text = String(episodeText || '')
+        return /^###\s*(?:SH|S)\d+\s*｜/m.test(text) && text.indexOf('【动作】') >= 0
+      }
+      const renderRevampBlockList = (scene, si) => {
+        const blocks = scene.blocks || []
+        if (!p15IsNineField()) return blocks.map((block, bi) => renderRevampBlock(scene, block, si, bi))
+        // v0.16.321：折叠门控。用 typeof 兜底，使「只切这一段」的纯函数测试环境（无 React 状态）退回全展开。
+        const p15FoldOf = typeof p15FoldState === 'undefined' ? null : p15FoldState
+        const p15CardKey = (shot) => 'shot|' + String(scene.no || '') + '|' + String(shot || '')
+        const groups = []
+        blocks.forEach((block, bi) => {
+          const raw = String(block.raw || '').trim()
+          const head = P15_SHOT_HEAD.exec(raw)
+          if (head) {
+            groups.push({ shot: head[1], timeRange: head[2], duration: head[3], camera: head[4], items: [{ block, bi, label: '' }] })
+            return
+          }
+          if (!groups.length) groups.push({ shot: '', timeRange: '', duration: '', camera: '', items: [] })
+          const field = P15_FIELD.exec(raw)
+          const fieldLabel = field ? String(field[1]).split(/[（(]/)[0].trim() : ''
+          groups[groups.length - 1].items.push({ block, bi, label: fieldLabel })
+        })
+        return groups.map((group, gi) => {
+          if (!group.shot && !group.items.some((item) => item.label)) {
+            return h('div', { key: 'p15-flat-' + gi, className: 'ad-rev-shot-plain' }, group.items.map((item) => renderRevampBlock(scene, item.block, si, item.bi)))
+          }
+          const cardKey = p15CardKey(group.shot)
+          const cardOpen = p15FoldOf ? p15FoldOf.isOpen(cardKey, false) : true
+          const labelItems = group.items.filter((item) => item.label)
+          return h('div', { key: 'p15-shot-' + gi, className: 'ad-rev-shot-card', 'data-shot-card': group.shot || String(gi + 1), 'data-p15-open': cardOpen ? '1' : '0', 'data-p15-key': cardKey, style: { border: '1px solid var(--ad-border, rgba(128,128,128,.28))', borderRadius: 8, padding: '8px 10px', margin: '10px 0', background: 'var(--ad-surface, transparent)' } },
+            h('div', { className: 'ad-rev-shot-head', style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'baseline', cursor: 'pointer' }, onClick: () => { if (p15FoldOf) p15FoldOf.toggle(cardKey, false) } },
+              p15FoldOf ? h('button', {
+                type: 'button',
+                className: 'ad-btn ad-sm',
+                'data-p15-fold-btn': cardKey,
+                'aria-expanded': cardOpen ? 'true' : 'false',
+                title: cardOpen ? '折叠这一镜' : '展开这一镜',
+                style: { flex: 'none' },
+                onClick: (event) => { if (event && event.stopPropagation) event.stopPropagation(); p15FoldOf.toggle(cardKey, false) },
+              }, cardOpen ? '− 折叠' : '+ 展开') : null,
+              h('strong', { style: { fontSize: 13 } }, group.shot || '未编号镜头'),
+              group.timeRange ? h('span', { className: 'ad-sub' }, group.timeRange) : null,
+              group.duration ? h('span', { className: 'ad-sub' }, group.duration) : null,
+              group.camera ? h('span', { className: 'ad-sub' }, group.camera) : null,
+              (labelItems.length && !cardOpen) ? h('span', { className: 'ad-sub', 'data-p15-fold-summary': 'true' }, '· ' + labelItems.length + ' 项（' + labelItems.map((item) => item.label).join('/') + '）') : null),
+            cardOpen ? labelItems.map((item) => h('div', { key: 'p15-row-' + item.bi, className: 'ad-rev-shot-row', 'data-shot-field': item.label, style: { display: 'flex', gap: 8, alignItems: 'flex-start', padding: '2px 0' } },
+              h('span', { className: 'ad-rev-shot-label', style: { flex: 'none', width: 40, fontSize: 12, lineHeight: '18px', color: 'var(--ad-label-secondary, #888)', textAlign: 'right' } }, item.label),
+              renderRevampBlock(scene, item.block, si, item.bi))) : null,
+            cardOpen ? group.items.filter((item) => !item.label && item.bi >= 0 && group.items.indexOf(item) > 0).map((item) => h('div', { key: 'p15-nolabel-' + item.bi, style: { display: 'flex', gap: 8, alignItems: 'flex-start', padding: '2px 0' } },
+              h('span', { style: { flex: 'none', width: 40 } }),
+              renderRevampBlock(scene, item.block, si, item.bi))) : null)
+        })
+      }
       const renderRevampReading = () => {
         const scenes = revampParsed.scenes
         if (!scenes.length) return h(RevEmpty, { title: '还没有场次', desc: '按「## 场景 N：内景-地点-时间」或「## S01 ｜ 0:00–0:54 ｜ 地点」识别', next: '可切「原文编辑」补场次标题' })
@@ -20588,33 +21013,29 @@ wbGenStatus === 'sent' && Date.now() - wbGenSentAt < 5000 ? h('span', { classNam
         },
           h('div', { className: 'ad-row ad-rev-reading-filter', style: { flexWrap: 'wrap', gap: 8, marginBottom: 8 } },
             h('span', { className: 'ad-sub', 'data-p11-scene-pos': 'true' }, '全部场景（' + scenes.length + ' 场）'),
+            h('button', { type: 'button', className: 'ad-btn ad-sm', 'data-p15-fold-all': 'open', title: '把所有场次与分镜卡全部展开', onClick: () => p15FoldState.setAll(true) }, '全部展开'),
+            h('button', { type: 'button', className: 'ad-btn ad-sm', 'data-p15-fold-all': 'close', title: '把所有场次与分镜卡全部折叠（只留场次标题）', onClick: () => p15FoldState.setAll(false) }, '全部折叠'),
             reviewDirty ? h('span', { className: 'ad-dirty' }, '● 批注未保存') : null),
           visibleScenes.map((scene, visibleIndex) => {
             const si = readingSceneIndexOf(visibleIndex)
             const sceneAnns = reviewAnnsAll.filter((ann) => String((ann.anchor && ann.anchor.sceneRef) || '') === ('场景' + scene.no))
-            return h('div', { key: 'rev-scene-read-' + si, className: 'ad-rev-scene', 'data-scene-index': String(si) },
-              h('div', { className: 'ad-rev-scene-head' },
+            const sceneFoldKey = 'scene|' + String(scene.no || '')
+            const sceneOpen = p15FoldState.isOpen(sceneFoldKey, true)
+            return h('div', { key: 'rev-scene-read-' + si, className: 'ad-rev-scene', 'data-scene-index': String(si), 'data-p15-scene-open': sceneOpen ? '1' : '0' },
+              h('div', { className: 'ad-rev-scene-head', style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'baseline', cursor: 'pointer' }, onClick: () => p15FoldState.toggle(sceneFoldKey, true) },
+                h('button', {
+                  type: 'button',
+                  className: 'ad-btn ad-sm',
+                  'data-p15-scene-fold': sceneFoldKey,
+                  'aria-expanded': sceneOpen ? 'true' : 'false',
+                  title: sceneOpen ? '收起这一场' : '展开这一场',
+                  style: { flex: 'none' },
+                  onClick: (event) => { if (event && event.stopPropagation) event.stopPropagation(); p15FoldState.toggle(sceneFoldKey, true) },
+                }, sceneOpen ? '− 收起' : '+ 展开'),
                 h('strong', null, '场景' + scene.no + ' ' + (scene.interior ? '内景' : '外景') + '·' + (scene.location || '未标地点') + (scene.time ? '·' + scene.time : '')),
                 h('span', { className: 'ad-rev-tree-meta', 'data-p12-scene-meta': 'true' }, '场次 ' + (si + 1) + '/' + scenes.length + ' · 对白 ' + dialogueCountOf(scene) + ' 句 · L' + scene.startLine + '-L' + scene.endLine),
                 sceneAnns.length ? h('span', { className: 'ad-rev-chip' }, sceneAnns.length + ' 条批注') : null),
-              scene.blocks.map((block, bi) => {
-                const marks = p11MarksForBlock(scene.no, block)
-                const highlighted = Boolean(p11Highlight && Number(p11Highlight.line) === Number(block.line))
-                return h('div', {
-                  key: 'rev-block-' + si + '-' + bi,
-                  className: 'ad-rev-block',
-                  'data-type': block.type,
-                  'data-block-line': String(block.line),
-                  'data-block-index': String(bi),
-                  'data-highlight': highlighted ? '1' : '0',
-                },
-                  h('span', { className: 'ad-rev-line' }, block.line),
-                  block.type === 'dialogue' && p12DialoguePrefixOf(block.raw) ? h('span', { className: 'ad-rev-who ad-rev-dlg-char', 'data-p12-role-chip': 'true', 'data-p12-char': 'true' }, p12DialoguePrefixOf(block.raw)) : null,
-                  block.type === 'transition' ? h('span', { className: 'ad-rev-block-text ad-rev-trans-pill', 'data-p12-transition-pill': 'true', 'data-p12-pill': 'true' }, block.raw) : h('span', { className: 'ad-rev-block-text' }, p14MentionNodes(block.type === 'dialogue' ? String(block.raw || '').slice(p12DialoguePrefixOf(block.raw).length) : block.raw)),
-                  h('span', { className: 'ad-rev-gutter ad-p11-gutter', 'data-p11-gutter': 'true' }, marks),
-                  h('span', { className: 'ad-rev-gutter' },
-                    h('button', { type: 'button', className: 'ad-btn ad-sm', title: '加建议批注', 'data-hf-ann-btn': 'true', disabled: reviewReadOnly, onClick: (event) => { p11LastBlockRef.current = { sceneNo: scene.no, block }; p11OpenComposer({ sceneNo: scene.no, block, severity: 'suggestion' }, event) } }, '批注')))
-              }))
+              sceneOpen ? renderRevampBlockList(scene, si) : null)
           }))
       }
       const SEVERITY_ORDER = ['blocker', 'major', 'suggestion']
@@ -21621,16 +22042,27 @@ wbGenStatus === 'sent' && Date.now() - wbGenSentAt < 5000 ? h('span', { classNam
         const selected = String(cardSelectedShot) === String(model.shotNo)
         const seg = cardSegmentOfShot(shot)
         const notes = cardDirectorNotes ? directorNoteModel(shot, cardBrief(), { episode: episodeOrder, shotIndex: index, sceneRef: seg && (seg.sceneRefs || [])[0] }) : null
-        return h('div', { key: 's5a-shot-' + model.shotNo + '-' + index, className: 'ad-rev-card-shot' + (selected ? ' ad-rev-card-shot-on' : ''), 'data-shot-number': model.shotNo, onClick: () => selectCardShot(shot) },
+        // v0.16.321：分镜页单镜卡也可折叠（同一份折叠状态，默认展开，行为不变）。
+        const foldKey = 'sbcard|' + String(model.shotNo)
+        const cardOpen = p15FoldState.isOpen(foldKey, true)
+        return h('div', { key: 's5a-shot-' + model.shotNo + '-' + index, className: 'ad-rev-card-shot' + (selected ? ' ad-rev-card-shot-on' : ''), 'data-shot-number': model.shotNo, 'data-p15-open': cardOpen ? '1' : '0', onClick: () => selectCardShot(shot) },
           h('div', { className: 'ad-rev-card-head' },
             h('strong', null, model.header),
             selected ? h(RevChip, { tone: 'ok' }, '已选中') : null,
+            h('button', {
+              type: 'button',
+              className: 'ad-btn ad-sm',
+              'data-p15-fold-btn': foldKey,
+              'aria-expanded': cardOpen ? 'true' : 'false',
+              title: cardOpen ? '折叠这一镜' : '展开这一镜',
+              onClick: (event) => { if (event && event.stopPropagation) event.stopPropagation(); p15FoldState.toggle(foldKey, true) },
+            }, cardOpen ? '− 折叠' : '+ 展开'),
             h('button', { type: 'button', className: 'ad-btn ad-sm', onClick: (event) => { if (event && event.stopPropagation) event.stopPropagation(); copyCardShot(shot) } }, '复制单镜')),
           h('div', { className: 'ad-rev-card-context' }, contextLine),
-          h('div', { className: 'ad-rev-card-sections' }, model.sections.map((section) => h('div', { key: 's5a-sec-' + section.key, className: 'ad-rev-card-sec', 'data-empty': section.empty ? 'true' : 'false' },
-            h('span', { className: 'ad-rev-card-k' }, section.label + '：'), h('span', { className: 'ad-rev-card-v' }, section.text)))),
-          h('div', { className: 'ad-rev-card-assets' }, renderAssetChipsS5b(shot)),
-          notes ? h('div', { className: 'ad-rev-card-notes' },
+          cardOpen ? h('div', { className: 'ad-rev-card-sections' }, model.sections.map((section) => h('div', { key: 's5a-sec-' + section.key, className: 'ad-rev-card-sec', 'data-empty': section.empty ? 'true' : 'false' },
+            h('span', { className: 'ad-rev-card-k' }, section.label + '：'), h('span', { className: 'ad-rev-card-v' }, section.text)))) : null,
+          cardOpen ? h('div', { className: 'ad-rev-card-assets' }, renderAssetChipsS5b(shot)) : null,
+          (cardOpen && notes) ? h('div', { className: 'ad-rev-card-notes' },
             h('div', { className: 'ad-rev-card-hint' }, '导演注记（VSC 只读；默认不计入复制）'),
             h('div', null, '镜头目的：' + (notes.purpose || CARD_PLACEHOLDER.empty)),
             notes.composition.length ? h('div', null, '构图建议：' + notes.composition.join('；')) : null) : null)
@@ -22458,9 +22890,37 @@ wbGenStatus === 'sent' && Date.now() - wbGenSentAt < 5000 ? h('span', { classNam
           title: '按磁盘文件重载插件（改完 index.js / lib 后点这里，1–3 秒后页面自动刷新）',
           onClick: () => {
             const notify = (message) => { try { if (typeof say === 'function') { say(message); return } } catch { /* ignore */ } try { window.dshToast && window.dshToast(message) } catch { /* ignore */ } }
-            api('plugin-reload').then(() => {
-              notify('插件重载中，1–3 秒后自动刷新页面')
-              window.setTimeout(() => { try { window.location.reload() } catch { /* ignore */ } }, 2400)
+            // v0.16.320：不再固定 2.4 秒后硬刷新。reconcileProfile 会把本插件 entry 停掉再起，
+            // 页面若正好在那个窗口里 boot，DSH 会记成「web boot: 1 entry did not activate」。
+            // 改成轮询 plugin-reload-status：state 到 done（或中间断过一次、现在又答得上话）才刷新。
+            const reloadNow = (note) => {
+              if (note) notify(note)
+              window.setTimeout(() => { try { window.location.reload() } catch { /* ignore */ } }, 250)
+            }
+            api('plugin-reload').then((result) => {
+              if (result && result.ok === false) { notify('重载不可用：' + ((result.error || result.reason) || '请重启 DSH')); return }
+              notify('插件重载中，重启完成后会自动刷新页面')
+              const startedAt = Date.now()
+              let sawGap = false // 轮询中间断过 → entry 确实被停掉过
+              const poll = () => {
+                if (Date.now() - startedAt > 30000) { notify('重载超过 30 秒仍未完成，请手动刷新或重启 DSH（页面未自动刷新）'); return }
+                api('plugin-reload-status').then((status) => {
+                  if (status && status.hmrAvailable === false) { notify('宿主未启用 HMR，请重启 DSH'); return }
+                  const reload = (status && status.reload) || {}
+                  if (reload.state === 'done') {
+                    const pending = Number(reload.pending) || 0
+                    if (pending > 0) reloadNow('重载完成，但有 ' + pending + ' 个模块这轮没换掉，可能需要再点一次或重启 DSH')
+                    else reloadNow('')
+                    return
+                  }
+                  if (reload.state === 'failed' || reload.state === 'unavailable') { notify('重载失败：' + (reload.error || '宿主报了未知错误') + '（页面未自动刷新）'); return }
+                  // 状态文件可能停在 scheduled/running（旧实例被停掉，回调没机会落盘）。
+                  // 只要轮询曾经断过、现在又答得上话，就说明 entry 已经重新启动，是安全刷新点。
+                  if (sawGap) { reloadNow(''); return }
+                  window.setTimeout(poll, 500)
+                }).catch(() => { sawGap = true; window.setTimeout(poll, 800) })
+              }
+              window.setTimeout(poll, 600)
             }).catch((error) => { notify('重载不可用：' + ((error && error.message) || '请重启 DSH')) })
           },
         }, '重载插件'))
@@ -23155,7 +23615,9 @@ wbGenStatus === 'sent' && Date.now() - wbGenSentAt < 5000 ? h('span', { classNam
                       scenes.map((scene, i) =>
                         h('div', { className: 'ad-scene', key: i },
                           h('div', { className: 'ad-scene-head' },
-                            `${scene.interior ? '内景' : '外景'} · ${scene.location || '未标地点'}${scene.time ? ' · ' + scene.time : ''}`),
+                            scene.nineField
+                              ? `${scene.slug || '未命名场次'}${scene.place ? ' · ' + scene.place : ''}${scene.time ? ' · ' + scene.time : ''}`
+                              : `${scene.interior ? '内景' : '外景'} · ${scene.location || '未标地点'}${scene.time ? ' · ' + scene.time : ''}`),
                           h('div', { className: 'ad-scene-meta' },
                             `场景 ${scene.no} · ${scene.dialogueCount} 句对白` +
                             `${scene.characters.length ? ' · ' + scene.characters.join('、') : ''} · ${scene.lines.length} 行`),

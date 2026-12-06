@@ -28,7 +28,7 @@ import { buildDramaContextCard, summarizeWriteFeedback } from './lib/context-car
 import { resolveCurrentProject } from './lib/context-project.js'
 import { listDataSources } from './lib/sources.js'
 import * as flowState from './lib/flow-state.js'
-import { scheduleHotReload } from './lib/plugin-reload.js'
+import { canHotReload, getReloadStatus, scheduleHotReload } from './lib/plugin-reload.js'
 import * as styleDna from './lib/style-dna.js'
 import * as styleInjection from './lib/style-injection.js'
 import * as assetReview from './lib/assets.js'
@@ -38,6 +38,8 @@ import * as assetMedia from './lib/asset-media.js'
 import * as assetGenerate from './lib/asset-generate.js'
 import { createAssetGenerationScheduler } from './lib/asset-scheduler.js'
 import { createBackendRegistry } from './lib/backends/index.js'
+// v0.16.321：ComfyUI 工作流目录列举（生图接口面板手动更换工作流用）。
+import { listWorkflowFiles } from './lib/backends/comfyui.js'
 import * as generation from './lib/generation.js'
 import * as orchestrator from './lib/orchestrator.js'
 import * as guard from './lib/guard.js'
@@ -84,6 +86,8 @@ const METHODS = [
   'ping',
   // fork-2（本 fork 新增）：宿主插件热重载（走 dsh-hmr 的 reconcileProfile，不重启进程）
   'plugin-reload',
+  // fork-2：查上一次重载的进度（客户端轮询到 done 再刷新页面，避开 entry 重启窗口）
+  'plugin-reload-status',
   'status',
   // P2-1 / E5（多数据源，Lead 批准、契约 §6 登记）：add-only，旧 67 条行为不变。
   'sources-list',
@@ -1604,15 +1608,33 @@ async function dispatch(method, input, root, scope, context = {}) {
     case 'backends-status': {
       const host = scope ? safeGet(scope, 'aiDramaHost') : undefined
       if (!host || !host.backends) return fail(500, 'no-backends', '后端注册表尚未就绪')
-      return { ok: true, ...(await host.backends.probe({ toolNames: null })) }
+      // v0.16.321：ComfyUI 需要 workspace 设置里的地址/Token 才能探测。
+      const settings = await store.getSettings(root).catch(() => null)
+      return { ok: true, ...(await host.backends.probe({ toolNames: null, settings })) }
     }
 
     case 'catalog': {
       const host = scope ? safeGet(scope, 'aiDramaHost') : undefined
       const backend = host && host.backends ? host.backends.get(input.backend || 'neowow') : null
       if (!backend || typeof backend.catalog !== 'function') return fail(400, 'no-catalog', '该后端不提供模型目录')
-      const models = await backend.catalog(input.kind || 'image', { refresh: Boolean(input.refresh) })
+      const settings = await store.getSettings(root).catch(() => null)
+      const result = await backend.catalog(input.kind || 'image', { refresh: Boolean(input.refresh), settings })
+      const models = Array.isArray(result) ? result : (result && Array.isArray(result.models) ? result.models : [])
       return { ok: true, backend: backend.id, kind: input.kind || 'image', count: models.length, models }
+    }
+
+    case 'comfyui-workflows': {
+      // v0.16.321：列出工作流目录下的 UI/API json，供「生图接口」面板手动更换默认工作流。
+      const settings = await store.getSettings(root).catch(() => null)
+      const comfy = settings && settings.comfyui ? settings.comfyui : {}
+      const workflowRoot = typeof comfy.workflowRoot === 'string' ? comfy.workflowRoot.trim() : ''
+      if (!workflowRoot) return { ok: true, workflowRoot: '', workflows: [], reason: 'no-root' }
+      const workflows = await listWorkflowFiles(workflowRoot).catch((error) => {
+        const message = error instanceof Error ? error.message : String(error)
+        return { error: message }
+      })
+      if (!Array.isArray(workflows)) return { ok: false, code: 'invalid-args', error: `工作流目录不可读：${workflowRoot}`, workflowRoot, workflows: [] }
+      return { ok: true, workflowRoot, workflows }
     }
 
     case 'estimate-generation': {
@@ -2095,7 +2117,18 @@ function createHandler(scope, config, pluginCtx, pluginHost) {
         return reply(200, {
           ok: true,
           scheduled: true,
-          note: '约 1–3 秒后按磁盘文件重新加载；随后刷新页面即可看到新代码',
+          note: '通常 1–3 秒完成；请轮询 plugin-reload-status，state 变成 done 再刷新页面',
+        })
+      }
+
+      // fork-2：上一次重载的进度。客户端靠它等到 entry 重启完成再刷新，
+      // 避免页面正好落在「entry 没 fiber」的窗口里，被 DSH 记成 web boot 失败。
+      if (method === 'plugin-reload-status') {
+        const hmr = getHostService('hmr')
+        return reply(200, {
+          ok: true,
+          hmrAvailable: canHotReload(hmr),
+          reload: getReloadStatus(),
         })
       }
 

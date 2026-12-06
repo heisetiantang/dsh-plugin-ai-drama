@@ -2,6 +2,68 @@
 
 本项目遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## fork-3 — 2026-12-06（本 fork 新增）
+
+**剧本页认九字段格式（场次 + 分镜卡）**
+
+本项目的剧本是「九字段」写法（`## S01 ｜ 0:00–0:54 ｜ 冷白实验室` + `### SH01 ｜ … ｜ 3.0s ｜ 景别 · 机位 · 运镜` + `【动作】【表情】【视线】【呼吸】【弧光】【声音】【字幕】【资产】【引擎】`），
+原版只认 `## 场景 …` 与 `角色：台词`，于是剧本页「场次 0 场」、台词被面板键值行（`姓名：韩萧`）污染成假角色。
+
+- `client.js` 场次解析：新增 `NINE_SCENE_RE` / `SOUND_LINE_RE` / `SOUND_SPEAKER_RE` / `resolveSpeakerName()`，
+  `parseEpisodeScenes(text, knownNames)` 先认九字段场次，再退回老格式；九字段场次里**禁用老台词正则**
+  （`表演：气声…`、`姓名：韩萧` 这类键值行会造出假角色），说话人只从 `【声音-…】` 行取，
+  并且**只在人物卡名里认人**（有卡时注解里的「平静／嘶哑／低声」一律不算说话人）。缓存 key 加 `namesKey`。
+- 剧本页「批注」阅读视图：九字段剧本按 SH 归组成卡片（`data-shot-card`），每镜一张小卡，
+  `动作/表情/视线/呼吸/弧光/声音…` 各占一行（`data-shot-field`），行内仍保留行号、批注按钮与高亮，
+  行为与原来逐行视图一致；老格式剧本渲染不变。
+- 资产清单：分析已判 `action: 'ignore'` 且未挂卡的旧行（面板键值行遗留）不再计入清单，
+  「已匹配 16 / 需制作 4」的 4 条假角色消失。
+
+**测试**：新增 `test/scene-parse-smoke.mjs`（20 项，直接从 client.js 切出解析段跑真实代码）与
+`test/shotcards-smoke.mjs`（10 项分组结构断言）；`public-smoke` 39/39、`ninefield-smoke` 11/11。
+
+## 0.16.320 — 2026-12-06（fork-2 修复）
+
+**重载插件不再把页面刷新到「entry 正在重启」的窗口里**
+
+现象：点「重载插件」后页面白屏，DSH 记一份 `crash-*-web-boot.log`，内容是
+`web boot: 1 entry did not activate` / `dsh-plugin-ai-drama: import failed (see console for the import error)`。
+
+根因：`scheduleHotReload()` 立刻回 `{ok:true, scheduled:true}`，客户端固定 2400ms 后 `window.location.reload()`；
+而 `hmr.reconcileProfile()` 是异步的——它会把本插件 entry 停掉、逐出变化模块、再重新启动。
+页面正好落在这个窗口里 boot 时，host 的 client 图里这一行还没恢复（`resolveSource` 对
+`entry.fiber === void 0` 直接跳过），渲染进程的 boot 审计就报「1 entry did not activate」，
+且因为没记录到 import 异常，措辞是通用的 `(see console for the import error)`。
+
+修复：
+
+- `lib/plugin-reload.js`：新增 `getReloadStatus()` + 模块级状态机（`scheduled → running → done | failed`），
+  并把状态**落到系统临时目录** `%TEMP%/dsh-plugin-ai-drama-reload-status.json`——reconcile 会把本模块自己重载掉，
+  纯内存状态在重启后必然丢失，轮询端会永远看不到 `done`。
+- `METHODS` 新增 `plugin-reload-status`（`POST /api/ai-drama/plugin-reload-status`）：回
+  `{ok, hmrAvailable, reload:{state, ok, error, scheduledAt, startedAt, finishedAt, delayMs}}`。
+- 客户端「重载插件」按钮改为轮询：调度成功后每 500ms 查一次状态，`done` 才刷新页面；
+  若轮询中间断过（entry 被停掉、路由暂时 404/连不上）而后又答得上话，也判为安全刷新点
+  ——旧实例被 dispose 时不一定来得及把 `done` 落盘，只靠状态字段会卡到超时。
+  `failed` / `unavailable` 只提示、**不刷新**（避免白屏）；`pending > 0` 提示「有模块这轮没换掉」；
+  超过 30 秒提示手动重启。宿主无 `hmr` 时直接提示「请重启 DSH」。
+
+**崩溃日志里那堆 CORS 报错也一并修了**
+
+现象：日志 console 段满屏 `Access to fetch at 'http://127.0.0.1:<port>/api/ai-drama/media-stream?…'
+from origin 'dsh-app://app' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header`，资产图全裂。
+
+根因：desktop 应用页面 origin 是 `dsh-app://app`，媒体流走宿主 `http://127.0.0.1:<port>`，属跨源请求，
+而 `createMediaStreamHandler()` 的每个出口都没带 CORS 头。
+
+修复（`lib/media.js`）：新增 `MEDIA_STREAM_CORS_HEADERS`（`access-control-allow-origin: *` +
+expose `content-range/etag/last-modified/content-length/accept-ranges`），200/206/304/416/405/错误响应全部带上；
+新增 `OPTIONS` 预检处理（204 + 允许 GET/HEAD + `access-control-allow-headers: *`）。ticket 本身是鉴权凭据，放开源不降低安全性。
+
+**测试**：`test/plugin-reload-smoke.mjs` 6 → 10 项（新增 done/failed/unavailable 三种状态、以及
+「新模块实例回读落盘状态」这一跨重启关键路径）；新增 `test/media-stream-cors-smoke.mjs`（4 项：常量、
+OPTIONS 预检、405、无效 ticket）。`node test/public-smoke.mjs` 39/39。
+
 ## fork-2 — 2026-12-05（本 fork 新增）
 
 **热重载插件（不再需要重启 DSH）**

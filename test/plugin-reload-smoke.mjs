@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 
-import { canHotReload, scheduleHotReload } from '../lib/plugin-reload.js'
+import { canHotReload, getReloadStatus, scheduleHotReload } from '../lib/plugin-reload.js'
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -77,4 +77,50 @@ assert.equal(canHotReload({ runExclusive: () => {} }), false)
   await wait(20)
 }
 
-console.log('plugin-reload: 6 passed, 0 failed')
+// 7. 成功一次后，状态要能被查到（客户端靠它决定何时刷新页面）
+{
+  const hmr = {
+    runExclusive: (operation) => Promise.resolve().then(operation),
+    reconcileProfile: () => Promise.resolve({ pending: [] }),
+  }
+  scheduleHotReload(hmr, { delayMs: 0 })
+  assert.equal(getReloadStatus().state, 'scheduled', '调度后应立刻可见 scheduled')
+  await wait(30)
+  const status = getReloadStatus()
+  assert.equal(status.state, 'done')
+  assert.equal(status.ok, true)
+  assert.ok(status.finishedAt, 'done 状态要带 finishedAt')
+}
+
+// 8. 关键：reconcile 会重载本模块自己。新模块实例（内存态 idle）必须能从落盘状态里
+//    读到上一轮的 done，否则客户端轮询会永远停在 idle、最后超时刷新。
+{
+  const fresh = await import('../lib/plugin-reload.js?restart=' + Date.now())
+  assert.equal(fresh.getReloadStatus().state, 'done', '重启后的新实例应回读 done')
+  assert.equal(fresh.getReloadStatus().ok, true)
+}
+
+// 9. 失败后状态要落 failed，并带一行错误文本（面板据此不刷新页面）
+{
+  const hmr = {
+    runExclusive: () => Promise.reject(new Error('entry restart failed')),
+    reconcileProfile: () => Promise.resolve(),
+  }
+  scheduleHotReload(hmr, { delayMs: 0 })
+  await wait(30)
+  const status = getReloadStatus()
+  assert.equal(status.state, 'failed')
+  assert.equal(status.ok, false)
+  assert.match(status.error, /entry restart failed/)
+}
+
+// 10. 宿主没有 HMR 时，状态标 unavailable，且错误文本包含 HMR
+{
+  scheduleHotReload(undefined)
+  const status = getReloadStatus()
+  assert.equal(status.state, 'unavailable')
+  assert.equal(status.ok, false)
+  assert.match(status.error, /HMR/)
+}
+
+console.log('plugin-reload: 10 passed, 0 failed')

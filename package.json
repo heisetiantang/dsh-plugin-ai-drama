@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-ai-drama",
-  "version": "0.16.319",
+  "version": "0.16.320",
   "type": "module",
   "description": "DeepSeek Harness 插件：AI 短剧工作区（立项 / 总纲 / 人物 / 剧本 / 分镜 / 素材 / 导出）+「短剧模式」Agent 预设（33 个 drama_* 工具、19 个随包技能、14 页签面板）",
   "main": "index.js",
@@ -56,6 +56,8 @@
     "test": "node test/public-smoke.mjs",
     "check": "node --check index.js && node --check client.js && node --check preset.js",
     "test:ninefield": "node test/ninefield-smoke.mjs",
+    "test:scene": "node test/scene-parse-smoke.mjs",
+    "test:shotcards": "node test/shotcards-smoke.mjs",
     "test:reload": "node test/plugin-reload-smoke.mjs && node test/plugin-reload-route.mjs"
   },
   "peerDependencies": {
